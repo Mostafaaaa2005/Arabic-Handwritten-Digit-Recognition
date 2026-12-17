@@ -7,12 +7,35 @@ import numpy as np
 import streamlit as st
 import torch
 from torch import nn
+from torchvision import models, transforms
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
-CHECKPOINT_PATH = PROJECT_DIR / "CNN" / "phase2_best_weights.pt"
+CUSTOM_CNN_CHECKPOINT_PATH = PROJECT_DIR / "CNN" / "phase2_best_weights.pt"
+RESNET18_CHECKPOINT_PATH = PROJECT_DIR / "CNN" / "Best_ResNet18.pth"
 SUPPORTED_TYPES = ("png", "jpg", "jpeg")
+MODEL_OPTIONS = ("Custom CNN", "ResNet18", "Both Models")
 BoundingBox = tuple[int, int, int, int]
+ModelSpec = tuple[nn.Module, str]
+
+RESNET18_EVAL_TRANSFORM = transforms.Compose(
+    [
+        transforms.ToPILImage(),
+        transforms.Grayscale(num_output_channels=3),
+        transforms.Resize((64, 64)),
+        transforms.ToTensor(),
+        transforms.Normalize(
+            mean=[0.485, 0.456, 0.406],
+            std=[0.229, 0.224, 0.225],
+        ),
+    ]
+)
+
+
+class ModelPrediction(TypedDict):
+    predictions: list[int]
+    confidences: list[float]
+    number: str
 
 
 class RecognitionRow(TypedDict):
@@ -22,6 +45,7 @@ class RecognitionRow(TypedDict):
     predictions: list[int]
     confidences: list[float]
     number: str
+    model_results: dict[str, ModelPrediction]
 
 
 class PipelineResult(TypedDict):
@@ -34,6 +58,7 @@ class PipelineResult(TypedDict):
     confidences: list[float]
     rows: list[RecognitionRow]
     number: str
+    model_results: dict[str, ModelPrediction]
 
 
 class CustomCNN(nn.Module):
@@ -62,12 +87,14 @@ class CustomCNN(nn.Module):
 
 @st.cache_resource(show_spinner="Loading the trained model...")
 def load_model() -> CustomCNN:
-    if not CHECKPOINT_PATH.is_file():
-        raise FileNotFoundError(f"Model checkpoint not found: {CHECKPOINT_PATH}")
+    if not CUSTOM_CNN_CHECKPOINT_PATH.is_file():
+        raise FileNotFoundError(
+            f"Model checkpoint not found: {CUSTOM_CNN_CHECKPOINT_PATH}"
+        )
 
     try:
         state_dict = torch.load(
-            CHECKPOINT_PATH,
+            CUSTOM_CNN_CHECKPOINT_PATH,
             map_location="cpu",
             weights_only=True,
         )
@@ -80,6 +107,40 @@ def load_model() -> CustomCNN:
     except (RuntimeError, TypeError) as exc:
         raise RuntimeError(
             "The checkpoint does not match the expected CustomCNN architecture."
+        ) from exc
+
+    model.eval()
+    return model
+
+
+@st.cache_resource(show_spinner="Loading the trained ResNet18 model...")
+def load_resnet18_model() -> nn.Module:
+    if not RESNET18_CHECKPOINT_PATH.is_file():
+        raise FileNotFoundError(
+            f"Model checkpoint not found: {RESNET18_CHECKPOINT_PATH}"
+        )
+
+    try:
+        state_dict = torch.load(
+            RESNET18_CHECKPOINT_PATH,
+            map_location="cpu",
+            weights_only=True,
+        )
+    except (OSError, RuntimeError, EOFError, pickle.UnpicklingError) as exc:
+        raise RuntimeError(
+            f"Could not safely load the ResNet18 checkpoint: {exc}"
+        ) from exc
+
+    model = models.resnet18(weights=None)
+    model.fc = nn.Sequential(  # type: ignore[assignment]
+        nn.Dropout(0.1),
+        nn.Linear(512, 10),
+    )
+    try:
+        model.load_state_dict(state_dict, strict=True)
+    except (RuntimeError, TypeError) as exc:
+        raise RuntimeError(
+            "The checkpoint does not match the expected ResNet18 architecture."
         ) from exc
 
     model.eval()
@@ -235,21 +296,26 @@ def draw_boxes(
     return result
 
 
-def run_pipeline(
-    image: np.ndarray,
-    model: CustomCNN,
-    right_to_left: bool = False,
-) -> PipelineResult:
-    binary = preprocess_image(image)
-    rows_of_boxes = group_boxes_into_rows(find_digit_boxes(binary))
-    if right_to_left:
-        rows_of_boxes = [list(reversed(row)) for row in rows_of_boxes]
-    boxes = [box for row in rows_of_boxes for box in row]
-    crops = extract_crops(binary, boxes)
-    digits = [normalize_digit(crop) for crop in crops]
-    batch = torch.from_numpy(np.stack(digits)).to(dtype=torch.float32)
-    if batch.shape[1:] != (1, 28, 28):
-        raise ValueError("Digit normalization did not produce 28 × 28 images.")
+def _predict_digits(
+    model: nn.Module,
+    digits: list[np.ndarray],
+    input_kind: str,
+) -> ModelPrediction:
+    if input_kind == "custom_cnn":
+        batch = torch.from_numpy(np.stack(digits)).to(dtype=torch.float32)
+        if batch.shape[1:] != (1, 28, 28):
+            raise ValueError("Digit normalization did not produce 28 × 28 images.")
+    elif input_kind == "resnet18":
+        batch = torch.stack(
+            [
+                RESNET18_EVAL_TRANSFORM(torch.from_numpy(digit))
+                for digit in digits
+            ]
+        )
+        if batch.shape[1:] != (3, 64, 64):
+            raise ValueError("ResNet18 preprocessing did not produce 64 × 64 images.")
+    else:
+        raise ValueError(f"Unsupported model input type: {input_kind}")
 
     with torch.inference_mode():
         probabilities = torch.softmax(model(batch), dim=1)
@@ -257,34 +323,94 @@ def run_pipeline(
 
     prediction_list = [int(value) for value in predictions.tolist()]
     confidence_list = [float(value) for value in confidences.tolist()]
+    return {
+        "predictions": prediction_list,
+        "confidences": confidence_list,
+        "number": "",
+    }
+
+
+def run_models_pipeline(
+    image: np.ndarray,
+    models_to_run: dict[str, ModelSpec],
+    primary_model: str,
+    right_to_left: bool = False,
+) -> PipelineResult:
+    if not models_to_run:
+        raise ValueError("At least one recognition model must be selected.")
+    if primary_model not in models_to_run:
+        raise ValueError("The primary model must be included in the selected models.")
+
+    binary = preprocess_image(image)
+    rows_of_boxes = group_boxes_into_rows(find_digit_boxes(binary))
+    if right_to_left:
+        rows_of_boxes = [list(reversed(row)) for row in rows_of_boxes]
+    boxes = [box for row in rows_of_boxes for box in row]
+    crops = extract_crops(binary, boxes)
+    digits = [normalize_digit(crop) for crop in crops]
+
+    model_results: dict[str, ModelPrediction] = {}
+    for model_name, (model, input_kind) in models_to_run.items():
+        model_results[model_name] = _predict_digits(model, digits, input_kind)
+
     rows = []
     offset = 0
     for row_boxes in rows_of_boxes:
         end = offset + len(row_boxes)
-        row_predictions = prediction_list[offset:end]
+        row_model_results: dict[str, ModelPrediction] = {}
+        for model_name, predictions in model_results.items():
+            row_predictions = predictions["predictions"][offset:end]
+            row_model_results[model_name] = {
+                "predictions": row_predictions,
+                "confidences": predictions["confidences"][offset:end],
+                "number": "".join(str(value) for value in row_predictions),
+            }
+
+        primary_result = row_model_results[primary_model]
         rows.append(
             {
                 "boxes": row_boxes,
                 "crops": crops[offset:end],
                 "digits": digits[offset:end],
-                "predictions": row_predictions,
-                "confidences": confidence_list[offset:end],
-                "number": "".join(str(value) for value in row_predictions),
+                "predictions": primary_result["predictions"],
+                "confidences": primary_result["confidences"],
+                "number": primary_result["number"],
+                "model_results": row_model_results,
             }
         )
         offset = end
 
+    for model_name, predictions in model_results.items():
+        predictions["number"] = "\n".join(
+            row["model_results"][model_name]["number"] for row in rows
+        )
+
+    primary_result = model_results[primary_model]
     return {
         "binary": binary,
         "boxes": boxes,
         "boxed_image": draw_boxes(image, boxes),
         "crops": crops,
         "digits": digits,
-        "predictions": prediction_list,
-        "confidences": confidence_list,
+        "predictions": primary_result["predictions"],
+        "confidences": primary_result["confidences"],
         "rows": rows,
-        "number": "\n".join(row["number"] for row in rows),
+        "number": primary_result["number"],
+        "model_results": model_results,
     }
+
+
+def run_pipeline(
+    image: np.ndarray,
+    model: CustomCNN,
+    right_to_left: bool = False,
+) -> PipelineResult:
+    return run_models_pipeline(
+        image,
+        {"Custom CNN": (model, "custom_cnn")},
+        primary_model="Custom CNN",
+        right_to_left=right_to_left,
+    )
 
 
 def main() -> None:
@@ -420,24 +546,37 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    try:
-        model = load_model()
-    except (FileNotFoundError, RuntimeError, OSError) as exc:
-        st.error(f"Model loading failed: {exc}")
-        st.stop()
-
     with st.container(border=True):
         st.markdown("#### Upload an image")
+        selected_model = st.selectbox(
+            "Recognition model",
+            MODEL_OPTIONS,
+            key="recognition_model",
+        )
         uploaded_file = st.file_uploader(
             "Choose a handwritten digit image",
             type=SUPPORTED_TYPES,
             help="Supported formats: PNG, JPG, JPEG.",
             label_visibility="collapsed",
+            key="uploaded_image",
         )
         reverse_order = st.checkbox(
             "Reverse digit order (right-to-left)",
             value=False,
         )
+
+    try:
+        models_to_run: dict[str, ModelSpec] = {}
+        if selected_model in ("Custom CNN", "Both Models"):
+            models_to_run["Custom CNN"] = (load_model(), "custom_cnn")
+        if selected_model in ("ResNet18", "Both Models"):
+            models_to_run["ResNet18"] = (load_resnet18_model(), "resnet18")
+        primary_model = (
+            "Custom CNN" if selected_model == "Both Models" else selected_model
+        )
+    except (FileNotFoundError, RuntimeError, OSError) as exc:
+        st.error(f"Model loading failed: {exc}")
+        st.stop()
 
     if uploaded_file is None:
         st.info("Upload an image to see the processed image, digit segments, and prediction.")
@@ -446,9 +585,17 @@ def main() -> None:
     image_bytes = uploaded_file.getvalue()
     try:
         image = decode_uploaded_image(image_bytes, uploaded_file.name)
-        result = run_pipeline(image, model, right_to_left=reverse_order)
+        result = run_models_pipeline(
+            image,
+            models_to_run,
+            primary_model=primary_model,
+            right_to_left=reverse_order,
+        )
     except (ValueError, cv2.error) as exc:
         st.error(str(exc))
+        return
+    except RuntimeError as exc:
+        st.error(f"Prediction failed: {exc}")
         return
 
     st.subheader("Image processing")
@@ -469,28 +616,57 @@ def main() -> None:
             st.markdown("**Detected digits**")
             st.image(result["boxed_image"], channels="BGR", use_container_width=True)
 
-    st.markdown(
-        f"""
-        <div class="result-card">
-          <div class="result-label">Recognized number</div>
-          <div class="result-number">{result["number"]}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    st.subheader("Recognized results")
+    result_columns = st.columns(len(result["model_results"]))
+    for column, (model_name, model_result) in zip(
+        result_columns,
+        result["model_results"].items(),
+    ):
+        with column:
+            with st.container(border=True):
+                st.markdown(f"**{model_name}**")
+                st.markdown(
+                    f'<div class="result-number">{model_result["number"]}</div>',
+                    unsafe_allow_html=True,
+                )
 
     segment_count = len(result["predictions"])
     st.subheader(f"Digit segments ({segment_count})")
     for row_number, row in enumerate(result["rows"], start=1):
         with st.container(border=True):
             st.markdown(f"**Row {row_number} · {row['number']}**")
+            model_names = list(row["model_results"])
+            if len(model_names) > 1:
+                row_result_columns = st.columns(len(model_names))
+                for column, model_name in zip(row_result_columns, model_names):
+                    with column:
+                        st.markdown(
+                            f"**{model_name} row result:** "
+                            f"`{row['model_results'][model_name]['number']}`"
+                        )
             for start in range(0, len(row["predictions"]), 5):
                 end = min(start + 5, len(row["predictions"]))
                 for column, index in zip(st.columns(end - start), range(start, end)):
+                    segment_predictions = []
                     with column:
                         st.image(row["digits"][index][0], clamp=True, use_container_width=True)
-                        st.markdown(f"**Segment {index + 1}: {row['predictions'][index]}**")
-                        st.caption(f"Confidence: {row['confidences'][index]:.1%}")
+                        st.caption(f"Segment {index + 1}")
+                        for model_name in model_names:
+                            model_result = row["model_results"][model_name]
+                            prediction = model_result["predictions"][index]
+                            confidence = model_result["confidences"][index]
+                            segment_predictions.append(prediction)
+                            st.markdown(f"**{model_name}**")
+                            st.markdown(f"Prediction: **{prediction}**")
+                            st.caption(f"Confidence: {confidence:.1%}")
+                        if len(segment_predictions) > 1 and len(set(segment_predictions)) > 1:
+                            st.warning(
+                                f"Models disagree: "
+                                + " vs ".join(
+                                    f"{name}={row['model_results'][name]['predictions'][index]}"
+                                    for name in model_names
+                                )
+                            )
 
     st.caption(
         "Confidence is the model's maximum softmax probability and is not a calibrated guarantee."

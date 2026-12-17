@@ -4,3 +4,4 @@ numpy==2.5.4
 opencv-python-headless==5.0.0.93
 streamlit==1.62.0
 torch==2.11.0+cpu
+torchvision==0.26.0+cpu

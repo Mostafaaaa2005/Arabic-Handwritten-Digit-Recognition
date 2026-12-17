@@ -7,3 +7,4 @@
 !/CNN/
 /CNN/*
 !/CNN/phase2_best_weights.pt
+!/CNN/Best_ResNet18.pth
