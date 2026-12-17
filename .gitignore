@@ -1,0 +1,9 @@
+# Keep only files required to run the Streamlit app.
+/*
+!/.gitignore
+!/app.py
+!/requirements.txt
+!/README.md
+!/CNN/
+/CNN/*
+!/CNN/phase2_best_weights.pt
