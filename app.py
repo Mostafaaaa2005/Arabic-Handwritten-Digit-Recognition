@@ -171,16 +171,11 @@ def preprocess_image(image: np.ndarray) -> np.ndarray:
     if image.ndim == 3:
         image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
-    blurred = cv2.GaussianBlur(image, (3, 3), 0)
-    _, binary = cv2.threshold(
-        blurred,
-        0,
-        255,
-        cv2.THRESH_BINARY + cv2.THRESH_OTSU,
-    )
-    border = np.concatenate((binary[0], binary[-1], binary[:, 0], binary[:, -1]))
-    if np.median(border) > 127:
-        binary = cv2.bitwise_not(binary)
+    background = cv2.GaussianBlur(image, (101, 101), 0)
+    background_safe = np.where(background == 0, 1.0, background).astype(np.float32)
+    normalized = (image.astype(np.float32) / background_safe) * 255.0
+    normalized = np.clip(normalized, 0, 255).astype(np.uint8)
+    _, binary = cv2.threshold(normalized, 180, 255, cv2.THRESH_BINARY_INV)
     kernel = np.ones((3, 3), np.uint8)
     return cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
 
